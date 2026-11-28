@@ -40,7 +40,7 @@ from logging.handlers import RotatingFileHandler
 
 import requests
 from mutagen.easyid3 import EasyID3
-from mutagen.id3 import APIC, ID3
+from mutagen.id3 import APIC, ID3, USLT
 from PyQt6.QtCore import (
     QEasingCurve,
     QPropertyAnimation,
@@ -1998,24 +1998,6 @@ def _detect_image_mime(data: bytes) -> str:
     return "image/jpeg"  # safe default; Spotify has served JPEG since 2015
 
 
-def _write_lyrics_mp3(filename: str, lyrics: str | None) -> None:
-    """Embed unsynchronised lyrics as an ID3 USLT frame (no-op without text).
-
-    ref: ID3v2.3 section 4.9 (USLT, unsynchronised lyrics/text transcription)
-         https://id3.org/id3v2.3.0#Unsychronised_lyrics.2Ftext_transcription
-    """
-    if not lyrics:
-        return
-    from mutagen.id3 import USLT
-
-    id3 = ID3(filename)
-    # one USLT per (language, description); replace ours so a re-tag doesn't stack copies
-    id3.delall("USLT")
-    id3.add(USLT(encoding=1, lang="XXX", desc="", text=lyrics))
-    id3.update_to_v23()
-    id3.save(v2_version=3)
-
-
 def _write_metadata_mp3(filename: str, tags: dict, cover_bytes: bytes | None) -> None:
     """Write ID3 tags + embedded cover art to an MP3.
 
@@ -2044,15 +2026,21 @@ def _write_metadata_mp3(filename: str, tags: dict, cover_bytes: bytes | None) ->
     # mutagen to downgrade text frames to a v2.3-allowed encoding (UTF-16
     # with BOM for non-ASCII, Latin-1 for ASCII) before writing.
     audio.save(v2_version=3)
-    if cover_bytes:
+    lyrics = tags.get("lyrics")
+    if cover_bytes or lyrics:
         id3 = ID3(filename)
-        mime = _detect_image_mime(cover_bytes)
-        # encoding=1 (UTF-16+BOM) is the only Unicode encoding v2.3 defines.
-        # type=3 is "Cover (front)" per the v2.3 APIC enum.
-        id3.add(APIC(encoding=1, mime=mime, type=3, desc="Cover", data=cover_bytes))
+        if cover_bytes:
+            mime = _detect_image_mime(cover_bytes)
+            # encoding=1 (UTF-16+BOM) is the only Unicode encoding v2.3 defines.
+            # type=3 is "Cover (front)" per the v2.3 APIC enum.
+            id3.add(APIC(encoding=1, mime=mime, type=3, desc="Cover", data=cover_bytes))
+        if lyrics:
+            # USLT is unique per (lang, desc); clear first so a re-tag replaces our text.
+            # ref: ID3v2.3 section 4.9 https://id3.org/id3v2.3.0
+            id3.delall("USLT")
+            id3.add(USLT(encoding=1, lang="XXX", desc="", text=lyrics))
         id3.update_to_v23()
         id3.save(v2_version=3)
-    _write_lyrics_mp3(filename, tags.get("lyrics"))
 
 
 def _write_metadata_m4a(filename: str, tags: dict, cover_bytes: bytes | None) -> None:

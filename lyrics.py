@@ -24,51 +24,64 @@ LRCLIB_SEARCH_URL = "https://lrclib.net/api/search"
 USER_AGENT = "Sunnify (https://github.com/sunnypatell/sunnify-spotify-downloader)"
 REQUEST_TIMEOUT_S = 15
 
-# Trailing bracketed additions that do not change the song. Others such as
-# "(Part 2)" or "(Cover)" name a different piece and are kept.
-_HARMLESS_WORDS = (
-    "live",
-    "remaster",
-    "version",
-    "edit",
-    "mix",
-    "mono",
-    "stereo",
-    "acoustic",
-    "demo",
-    "radio",
-    "single",
-    "album",
-    "feat",
-    "featuring",
-    "ft",
+# Trailing additions that do not change the song, either bracketed ("(Live)",
+# "[Remastered 2011]") or Spotify's " - Remastered 2011" tail. Others such as
+# "(Part 2)", "(Cover)" or "(Radio Gaga)" name a different piece and are kept.
+# An addition is harmless when it opens with one of these words ("Live in Berlin",
+# "feat. Someone") or when every word of it is routine release vocabulary.
+_LEADING_WORDS = frozenset({"live", "feat", "featuring", "ft"})
+_ROUTINE_WORDS = frozenset(
+    {"version", "edit", "mix", "mono", "stereo", "acoustic", "demo", "radio", "single", "album"}
+    | {"original"}
 )
-_TRAILING_BRACKET = re.compile(r"\s*[(\[][^)\]]*[)\]]\s*$")
+_ROUTINE_PREFIX = "remaster"  # remaster, remastered, remastering
+_TRAILING_ADDITION = re.compile(
+    r"\s*[(\[][^)\]]*[)\]]\s*$"  # "(Live)" / "[Remastered 2011]"
+    r"|\s+[-\u2013\u2014]\s+[^-\u2013\u2014]*$"  # " - Remastered 2011"
+)
 
 SCORE_EXACT_ARTIST = 2
 SCORE_PREFIX_ARTIST = 1
 
+# One shared session: connection reuse across the per-track tag threads.
+_session = requests.Session()
 
-def _fold(text: str) -> str:
-    """Lowercase and strip accents."""
-    decomposed = unicodedata.normalize("NFKD", text.casefold())
-    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+
+def _fold_char(ch: str) -> str:
+    """Strip an accent from a Latin letter ("é" -> "e"); leave every other script alone.
+
+    Dropping every combining mark would merge distinct words in other scripts
+    ("が"/"か" in Japanese, "दिल"/"दाल" in Hindi), and lyrics for the wrong
+    song are worse than none.
+    """
+    decomposed = unicodedata.normalize("NFKD", ch)
+    if decomposed[0].isascii():
+        return "".join(c for c in decomposed if not unicodedata.combining(c))
+    return ch
 
 
 def _is_harmless(group: str) -> bool:
-    words = [w for w in re.split(r"[^a-z]+", _fold(group)) if w]
-    return any(w.startswith(h) for w in words for h in _HARMLESS_WORDS)
+    words = [w for w in re.split(r"[^a-z0-9]+", "".join(map(_fold_char, group.casefold()))) if w]
+    if not words:
+        return False
+    if words[0] in _LEADING_WORDS:
+        return True
+    return all(w in _ROUTINE_WORDS or w.isdigit() or w.startswith(_ROUTINE_PREFIX) for w in words)
+
+
+def strip_harmless_additions(value: str) -> str:
+    """The title without trailing "(Live)" / "- Remastered 2011" style additions."""
+    text = value or ""
+    while (match := _TRAILING_ADDITION.search(text)) and _is_harmless(match.group()):
+        text = text[: match.start()]
+    return text.strip()
 
 
 def normalize(value: str) -> str:
-    """Compare-friendly form: no case, accents, punctuation or harmless trailing brackets."""
-    text = value or ""
-    while True:
-        match = _TRAILING_BRACKET.search(text)
-        if match is None or not _is_harmless(match.group()):
-            break
-        text = text[: match.start()]
-    kept = "".join(ch if ch.isalnum() or ch == " " else " " for ch in _fold(text))
+    """Compare-friendly form: no case, Latin accents, punctuation or harmless additions."""
+    folded = "".join(map(_fold_char, strip_harmless_additions(value).casefold()))
+    # letters, numbers and marks of any script; marks carry meaning in Indic and Thai
+    kept = "".join(ch if unicodedata.category(ch)[0] in "LNM" else " " for ch in folded)
     return " ".join(kept.split())
 
 
@@ -118,7 +131,7 @@ def best_match(entries: object, title: str, artist: str) -> str | None:
     return best_text
 
 
-def fetch_lyrics(title: str, artist: str, session: requests.Session | None = None) -> str | None:
+def fetch_lyrics(title: str, artist: str) -> str | None:
     """Plain-text lyrics for a song, or None when none are found or the lookup fails.
 
     Never raises on network or service trouble: lyrics are an extra, and a
@@ -130,11 +143,13 @@ def fetch_lyrics(title: str, artist: str, session: requests.Session | None = Non
         return None
     # Spotify joins several artists with commas; LRCLIB indexes the lead artist.
     lead_artist = artist.split(",")[0].strip()
-    getter = session.get if session is not None else requests.get
+    # Search without the "- Remastered 2011" tail: LRCLIB usually lists the plain title,
+    # and best_match compares both sides loosely anyway.
+    query_title = strip_harmless_additions(title) or title
     try:
-        response = getter(
+        response = _session.get(
             LRCLIB_SEARCH_URL,
-            params={"track_name": title, "artist_name": lead_artist},
+            params={"track_name": query_title, "artist_name": lead_artist},
             headers={"User-Agent": USER_AGENT},
             timeout=REQUEST_TIMEOUT_S,
         )

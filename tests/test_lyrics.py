@@ -5,7 +5,10 @@ The lyrics in these fixtures are invented; no network is touched.
 
 from __future__ import annotations
 
+import shutil
 import struct
+import subprocess
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -13,8 +16,18 @@ import requests
 
 import lyrics as lyrics_mod
 from lyrics import artist_score, best_match, fetch_lyrics, normalize, same_title
+from Spotify_Downloader import SETTINGS
 
 LYRICS = "first invented line\nsecond invented line"
+
+
+@pytest.fixture(autouse=True)
+def _no_real_network():
+    """A test that forgets to stub the lyrics service must fail, not call lrclib.net."""
+    with patch.object(
+        lyrics_mod._session, "get", side_effect=AssertionError("real network call in a test")
+    ):
+        yield
 
 
 def _entry(title="Song", artist="Band", text=LYRICS, **extra):
@@ -34,6 +47,45 @@ class TestNormalize:
     @pytest.mark.parametrize("suffix", [" (Part 2)", " (Cover)", " (Instrumental)"])
     def test_keeps_brackets_that_name_another_piece(self, suffix):
         assert not same_title("Song" + suffix, "Song")
+
+    @pytest.mark.parametrize(
+        "title",
+        ["Song - Live", "Song - Remastered 2011", "Song - 2011 Remaster", "Song - Radio Edit"],
+    )
+    def test_drops_spotify_dash_tail(self, title):
+        assert same_title(title, "Song")
+
+    @pytest.mark.parametrize("title", ["Song - Part 2", "Song - Reprise", "Song (Radio Gaga)"])
+    def test_keeps_dash_tail_and_brackets_with_other_words(self, title):
+        assert not same_title(title, "Song")
+
+    @pytest.mark.parametrize("word", ["Democracy", "Mixtape", "Lively", "Editorial"])
+    def test_harmless_words_match_whole_words_not_prefixes(self, word):
+        assert not same_title(f"Song ({word})", "Song")
+
+    @pytest.mark.parametrize(
+        "addition",
+        ["(Live at Wembley 1986)", "(feat. Someone Else)", "- Live in Berlin", "[Original Mix]"],
+    )
+    def test_live_and_feat_openers_cover_any_trailing_text(self, addition):
+        assert same_title(f"Song {addition}", "Song")
+
+    def test_a_routine_word_inside_another_phrase_is_not_enough(self):
+        assert not same_title("Song (Everybody Wants to Mix)", "Song")
+
+    def test_hyphen_inside_a_name_is_not_a_tail(self):
+        assert normalize("Jay-Z - Live") == "jay z"
+
+    @pytest.mark.parametrize(
+        ("left", "right"),
+        [("दिल", "दाल"), ("が", "か"), ("สวัสดี", "สวสด"), ("안녕", "안뇽")],
+    )
+    def test_other_scripts_keep_their_marks(self, left, right):
+        assert not same_title(left, right)
+
+    def test_non_latin_titles_still_match_themselves(self):
+        assert same_title("Привет (Live)", "привет")
+        assert same_title("ありがとう", "ありがとう")
 
     def test_empty_titles_never_match(self):
         assert not same_title("", "")
@@ -91,7 +143,7 @@ def _response(status=200, payload=None):
 class TestFetchLyrics:
     def test_queries_lead_artist_with_identifying_user_agent(self):
         with patch.object(
-            lyrics_mod.requests, "get", return_value=_response(payload=[_entry()])
+            lyrics_mod._session, "get", return_value=_response(payload=[_entry()])
         ) as get:
             result = fetch_lyrics("Song", "Band, Guest Artist")
 
@@ -101,31 +153,33 @@ class TestFetchLyrics:
         assert "Sunnify" in kwargs["headers"]["User-Agent"]
         assert kwargs["timeout"] == lyrics_mod.REQUEST_TIMEOUT_S
 
+    def test_searches_without_the_spotify_dash_tail(self):
+        with patch.object(
+            lyrics_mod._session, "get", return_value=_response(payload=[_entry()])
+        ) as get:
+            assert fetch_lyrics("Song - Remastered 2011", "Band") == LYRICS
+        assert get.call_args.kwargs["params"]["track_name"] == "Song"
+
     def test_no_artist_means_no_request(self):
-        with patch.object(lyrics_mod.requests, "get") as get:
+        with patch.object(lyrics_mod._session, "get") as get:
             assert fetch_lyrics("Intro", "") is None
             assert fetch_lyrics("", "Band") is None
         get.assert_not_called()
 
-    def test_uses_given_session(self):
-        session = MagicMock()
-        session.get.return_value = _response(payload=[_entry()])
-        assert fetch_lyrics("Song", "Band", session=session) == LYRICS
-
     @pytest.mark.parametrize("status", [404, 429, 500])
     def test_service_errors_return_none(self, status):
-        with patch.object(lyrics_mod.requests, "get", return_value=_response(status=status)):
+        with patch.object(lyrics_mod._session, "get", return_value=_response(status=status)):
             assert fetch_lyrics("Song", "Band") is None
 
     @pytest.mark.parametrize("error", [requests.ConnectionError("down"), requests.Timeout()])
     def test_network_errors_return_none(self, error):
-        with patch.object(lyrics_mod.requests, "get", side_effect=error):
+        with patch.object(lyrics_mod._session, "get", side_effect=error):
             assert fetch_lyrics("Song", "Band") is None
 
     def test_unreadable_body_returns_none(self):
         resp = _response()
         resp.json.side_effect = ValueError("not json")
-        with patch.object(lyrics_mod.requests, "get", return_value=resp):
+        with patch.object(lyrics_mod._session, "get", return_value=resp):
             assert fetch_lyrics("Song", "Band") is None
 
 
@@ -225,6 +279,34 @@ class TestEmbedLyrics:
         audio.save.assert_called_once()
 
 
+@pytest.mark.skipif(shutil.which("ffmpeg") is None, reason="ffmpeg not installed")
+def test_m4a_real_file_roundtrip(tmp_path):
+    from mutagen.mp4 import MP4
+
+    from Spotify_Downloader import _write_metadata_m4a
+
+    path = str(tmp_path / "real.m4a")
+    subprocess.run(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc",
+            "-t",
+            "0.2",
+            "-c:a",
+            "aac",
+            path,
+        ],
+        check=True,
+    )
+    _write_metadata_m4a(path, {**TAGS, "lyrics": LYRICS}, None)
+    assert MP4(path)["\xa9lyr"] == [LYRICS]
+
+
 class TestTagThreadLookup:
     """WritingMetaTagsThread only goes online when the track asked for lyrics."""
 
@@ -251,6 +333,17 @@ class TestTagThreadLookup:
         fetch.assert_called_once_with("Song", "Band")
         assert writer.call_args.args[1]["lyrics"] == LYRICS
 
+    @pytest.mark.parametrize("ext", [".opus", ".wav"])
+    def test_formats_without_lyrics_never_go_online(self, tmp_path, ext):
+        from Spotify_Downloader import WritingMetaTagsThread
+
+        thread = WritingMetaTagsThread(
+            {**TAGS, "cover": "", "wantLyrics": True}, str(tmp_path / f"t{ext}")
+        )
+        with patch("Spotify_Downloader.fetch_lyrics") as fetch:
+            thread.run()
+        fetch.assert_not_called()
+
     def test_failed_lookup_still_writes_tags(self, tmp_path):
         from Spotify_Downloader import WritingMetaTagsThread
 
@@ -275,3 +368,58 @@ class TestSetting:
         assert setting.cli_flag == "--lyrics"
         assert MusicScraper().fetch_lyrics is False
         assert scraper_kwargs_from({"lyrics": True})["fetch_lyrics"] is True
+
+
+class TestScraperAndCli:
+    """The opt-in travels from setting to flag to the tag payload; off never asks for lyrics."""
+
+    @staticmethod
+    def _emitted_meta(tmp_path, *, fetch):
+        from Spotify_Downloader import MusicScraper
+
+        scraper = MusicScraper(fetch_lyrics=fetch)
+        scraper.song_meta = MagicMock()
+        scraper.add_song_meta = MagicMock()
+        scraper.error_signal = MagicMock()
+        scraper.count_updated = MagicMock()
+        track = SimpleNamespace(
+            id="id1",
+            title="Song",
+            artists="Band",
+            album="Al",
+            release_date="2025",
+            cover_url="",
+            duration_ms=1000,
+        )
+
+        def fake_download(_query, dest, **_kw):
+            open(dest, "wb").close()
+            return dest
+
+        scraper.download_track_audio = fake_download
+        scraper._download_one_track(track, str(tmp_path), None)
+        return scraper.add_song_meta.emit.call_args.args[0]
+
+    def test_payload_asks_for_lyrics_only_when_enabled(self, tmp_path):
+        assert self._emitted_meta(tmp_path, fetch=True)["wantLyrics"] is True
+        other = tmp_path / "off"
+        other.mkdir()
+        assert self._emitted_meta(other, fetch=False)["wantLyrics"] is False
+
+    def _args(self, **kw):
+        base = {s.cli_flag.lstrip("-").replace("-", "_"): None for s in SETTINGS if s.cli_flag}
+        return SimpleNamespace(**{**base, **kw})
+
+    @pytest.mark.parametrize(
+        ("saved", "flag", "expected"),
+        [(False, None, False), (True, None, True), (False, True, True), (True, False, False)],
+    )
+    def test_cli_flag_beats_saved_setting(self, saved, flag, expected):
+        import threading
+
+        import sunnify_cli as cli
+
+        cfg = {s.key: s.default for s in SETTINGS}
+        cfg["lyrics"] = saved
+        scraper = cli._build_scraper(self._args(lyrics=flag), cfg, threading.Event())
+        assert scraper.fetch_lyrics is expected
