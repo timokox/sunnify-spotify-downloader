@@ -84,6 +84,11 @@ sunnify download <url> [--out DIR] [--format mp3|m4a|opus|flac|wav]
   force-quits.
 - `--cookies FILE` is only for networks YouTube gates; see
   [YouTube cookies](#youtube-cookies).
+- `--lyrics` embeds each song's plain-text lyrics from [LRCLIB](https://lrclib.net)
+  (mp3, m4a and flac; opus and wav carry none). It is off by default because the
+  artist and title are sent to that service. A song without a confident title and
+  artist match keeps its normal tags. Persist it with
+  `sunnify config --set lyrics=true`.
 
 ### Exit codes
 
