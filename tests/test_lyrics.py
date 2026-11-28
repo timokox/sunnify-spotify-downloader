@@ -423,3 +423,30 @@ class TestScraperAndCli:
         cfg["lyrics"] = saved
         scraper = cli._build_scraper(self._args(lyrics=flag), cfg, threading.Event())
         assert scraper.fetch_lyrics is expected
+
+
+class TestSettingsDialogLyrics:
+    @pytest.mark.parametrize("stored", [False, True])
+    def test_checkbox_shows_and_returns_the_stored_value(self, qapp, stored):
+        from Spotify_Downloader import SettingsDialog
+
+        dlg = SettingsDialog(None, {"lyrics": stored})
+        assert dlg._lyrics_cb.isChecked() is stored
+        assert dlg.result_config()["lyrics"] is stored
+
+    def test_toggling_the_checkbox_changes_the_result(self, qapp):
+        from Spotify_Downloader import SettingsDialog
+
+        dlg = SettingsDialog(None, {})
+        assert dlg.result_config()["lyrics"] is False  # off by default
+        dlg._lyrics_cb.setChecked(True)
+        assert dlg.result_config()["lyrics"] is True
+
+    def test_saved_value_survives_a_config_round_trip(self, tmp_path):
+        import Spotify_Downloader as sd
+
+        with patch.object(sd, "_config_path", return_value=str(tmp_path / "config.json")):
+            sd.save_config({"lyrics": True})
+            assert sd.load_config()["lyrics"] is True
+            sd.save_config({"lyrics": "yes"})  # junk in the file falls back to the default
+            assert sd.load_config()["lyrics"] is False

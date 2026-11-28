@@ -2347,7 +2347,7 @@ class SettingsDialog(QDialog):
                 "Off (default). On: looks up each song's lyrics on lrclib.net and "
                 "writes them into the file's tags. The artist and title are sent to "
                 "that service. Songs without a confident match stay without lyrics. "
-                "Needs 'Add metadata' to be on; opus and wav files carry no lyrics.",
+                "Needs 'Add Meta Tags' to be on; opus and wav files carry no lyrics.",
             ),
         ]
         _fm = QFontMetrics(self.font())
